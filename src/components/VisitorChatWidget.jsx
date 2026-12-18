@@ -118,8 +118,29 @@ export default function VisitorChatWidget() {
   const [hasInteracted, setHasInteracted] = useState(false);
 
   const wsRef = useRef(null);
+  const wsConvIdRef = useRef(null);
+  const conversationIdRef = useRef(conversationId);
+  const visitorUuidRef = useRef(visitorUuid);
+  const chatStatusRef = useRef(chatStatus);
+  const startPromiseRef = useRef(null); // single-flight lock for startChatSession
+  const outboundQueueRef = useRef([]); // queued messages waiting for WS OPEN
+  const reconnectTimerRef = useRef(null);
+  const reconnectAttemptRef = useRef(0);
+  const intentionalCloseRef = useRef(false);
   const messagesEndRef = useRef(null);
   const replyTimerRef = useRef(null); // 30s auto-message timer
+
+  useEffect(() => {
+    conversationIdRef.current = conversationId;
+  }, [conversationId]);
+
+  useEffect(() => {
+    visitorUuidRef.current = visitorUuid;
+  }, [visitorUuid]);
+
+  useEffect(() => {
+    chatStatusRef.current = chatStatus;
+  }, [chatStatus]);
 
   // Auto-scroll to bottom of chat
   useEffect(() => {
@@ -192,6 +213,15 @@ export default function VisitorChatWidget() {
     localStorage.removeItem("visitor_name");
     localStorage.removeItem("visitor_email");
     localStorage.removeItem("visitor_phone");
+    conversationIdRef.current = null;
+    visitorUuidRef.current = null;
+    startPromiseRef.current = null;
+    outboundQueueRef.current = [];
+    reconnectAttemptRef.current = 0;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     setConversationId(null);
     setVisitorUuid(null);
     setVisitorName("");
@@ -209,8 +239,10 @@ export default function VisitorChatWidget() {
       replyTimerRef.current = null;
     }
     if (wsRef.current) {
+      intentionalCloseRef.current = true;
       wsRef.current.close();
       wsRef.current = null;
+      wsConvIdRef.current = null;
     }
   };
 
@@ -235,53 +267,117 @@ export default function VisitorChatWidget() {
     }
   };
 
-  // 2. Start or resume chat session directly without upfront forms
-  const startChatSession = async () => {
-    try {
-      setChatStatus("CONNECTING");
+  // 2. Start or resume chat session directly without upfront forms (single-flight locked)
+  const startChatSession = () => {
+    if (conversationIdRef.current) {
+      return Promise.resolve(conversationIdRef.current);
+    }
+    if (startPromiseRef.current) {
+      return startPromiseRef.current;
+    }
 
-      const res = await fetch(`${API_BASE_URL}/chat/start`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          uuid: visitorUuid || undefined,
-          name: visitorName.trim() || undefined,
-          email: visitorEmail.trim() || undefined,
-          phone: visitorPhone.trim() || undefined,
-        }),
-      });
+    const promise = (async () => {
+      try {
+        setChatStatus("CONNECTING");
 
-      if (!res.ok) throw new Error("Failed to start chat session");
+        const existingUuid =
+          visitorUuidRef.current || localStorage.getItem("visitor_uuid") || undefined;
 
-      const data = await res.json();
-      setConversationId(data.conversation_id);
-      setVisitorUuid(data.visitor_uuid);
+        const res = await fetch(`${API_BASE_URL}/chat/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            uuid: existingUuid,
+            name: visitorName.trim() || undefined,
+            email: visitorEmail.trim() || undefined,
+            phone: visitorPhone.trim() || undefined,
+          }),
+        });
 
-      // Persist visitor details and session in localStorage
-      localStorage.setItem("visitor_conversation_id", data.conversation_id);
-      localStorage.setItem("visitor_uuid", data.visitor_uuid);
+        if (!res.ok) throw new Error("Failed to start chat session");
 
-      await fetchHistory(data.conversation_id, data.visitor_uuid);
-      return data.conversation_id;
-    } catch (err) {
-      console.error("Direct chat session start error:", err);
-      setChatStatus("DISCONNECTED");
-      return null;
+        const data = await res.json();
+        conversationIdRef.current = data.conversation_id;
+        visitorUuidRef.current = data.visitor_uuid;
+
+        // Persist visitor details and session in localStorage before updating React state
+        localStorage.setItem("visitor_conversation_id", data.conversation_id);
+        localStorage.setItem("visitor_uuid", data.visitor_uuid);
+
+        setConversationId(data.conversation_id);
+        setVisitorUuid(data.visitor_uuid);
+
+        await fetchHistory(data.conversation_id, data.visitor_uuid);
+        return data.conversation_id;
+      } catch (err) {
+        console.error("Direct chat session start error:", err);
+        setChatStatus("DISCONNECTED");
+        return null;
+      } finally {
+        startPromiseRef.current = null;
+      }
+    })();
+
+    startPromiseRef.current = promise;
+    return promise;
+  };
+
+  const flushOutboundQueue = () => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    while (outboundQueueRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
+      const nextText = outboundQueueRef.current[0];
+      try {
+        ws.send(JSON.stringify({ message: nextText }));
+        outboundQueueRef.current.shift();
+      } catch (err) {
+        console.error("Failed to send queued message:", err);
+        break;
+      }
     }
   };
 
-  // 3. Connect WebSocket when conversationId is available
-  useEffect(() => {
-    if (!conversationId) return;
+  const connectWebSocket = (convId) => {
+    if (!convId) return;
 
-    const ws = new WebSocket(`${WS_BASE_URL}/ws/visitor/${conversationId}`);
+    // Avoid opening a duplicate socket if one is already connecting/open for this conversation
+    if (
+      wsRef.current &&
+      wsConvIdRef.current === convId &&
+      (wsRef.current.readyState === WebSocket.OPEN ||
+        wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+
+    if (wsRef.current) {
+      intentionalCloseRef.current = true;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+
+    intentionalCloseRef.current = false;
+    const ws = new WebSocket(`${WS_BASE_URL}/ws/visitor/${convId}`);
     wsRef.current = ws;
+    wsConvIdRef.current = convId;
 
     ws.onopen = () => {
-      setChatStatus((prev) => (prev === "ACTIVE" ? "ACTIVE" : "WAITING"));
+      if (wsRef.current !== ws) return;
+      reconnectAttemptRef.current = 0;
+      setChatStatus((prev) =>
+        prev === "ACTIVE" || prev === "CLOSED" ? prev : "WAITING"
+      );
+      flushOutboundQueue();
     };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
       const data = JSON.parse(event.data);
 
       if (data.type === "message") {
@@ -332,11 +428,47 @@ export default function VisitorChatWidget() {
     };
 
     ws.onclose = () => {
-      setChatStatus("DISCONNECTED");
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      wsConvIdRef.current = null;
+      setChatStatus((prev) => (prev === "CLOSED" ? "CLOSED" : "DISCONNECTED"));
+
+      // Reconnect automatically if the server was waking up or dropped the connection
+      if (
+        !intentionalCloseRef.current &&
+        conversationIdRef.current === convId &&
+        chatStatusRef.current !== "CLOSED"
+      ) {
+        const attempt = reconnectAttemptRef.current;
+        reconnectAttemptRef.current = attempt + 1;
+        const delay = Math.min(1000 * 2 ** attempt, 10000);
+        reconnectTimerRef.current = setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (conversationIdRef.current === convId) {
+            connectWebSocket(convId);
+          }
+        }, delay);
+      }
     };
+  };
+
+  // 3. Connect WebSocket when conversationId is available
+  useEffect(() => {
+    if (!conversationId) return;
+
+    connectWebSocket(conversationId);
 
     return () => {
-      if (ws) ws.close();
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (wsRef.current) {
+        intentionalCloseRef.current = true;
+        wsRef.current.close();
+        wsRef.current = null;
+        wsConvIdRef.current = null;
+      }
     };
   }, [conversationId]);
 
@@ -347,23 +479,26 @@ export default function VisitorChatWidget() {
     setHasInteracted(true);
     if (nextOpen) {
       setShowCallout(false);
-      if (conversationId && visitorUuid) {
-        fetchHistory(conversationId, visitorUuid);
+      const currentConvId = conversationIdRef.current;
+      const currentVisitorUuid = visitorUuidRef.current;
+      if (currentConvId && currentVisitorUuid) {
+        fetchHistory(currentConvId, currentVisitorUuid);
+        connectWebSocket(currentConvId);
       } else {
         startChatSession();
       }
     }
   };
 
-  // 4. Send Message over WebSocket — with optimistic pending and auto-connect
+  // 4. Send Message over WebSocket — with optimistic pending, outbound queue, and auto-connect
   const handleSendMessage = async (e) => {
     e.preventDefault();
     const text = inputText.trim();
     if (!text) return;
 
-    // Create an optimistic pending message
+    const pendingId = `pending-${++pendingIdCounter}`;
     const pendingMsg = {
-      _pendingId: `pending-${++pendingIdCounter}`,
+      _pendingId: pendingId,
       message: text,
       sender_type: "VISITOR",
       sender_name: "You",
@@ -374,17 +509,35 @@ export default function VisitorChatWidget() {
     setPendingMessages((prev) => [...prev, pendingMsg]);
     setInputText("");
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ message: text }));
-    } else {
-      const activeConvId = conversationId || (await startChatSession());
-      if (activeConvId && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ message: text }));
-      }
-    }
-
     // Start the fake typing indicator + 30s auto-message timer
     startReplyTimer();
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ message: text }));
+      return;
+    }
+
+    // Queue message so ws.onopen sends it as soon as the socket finishes connecting
+    outboundQueueRef.current.push(text);
+
+    const activeConvId = conversationIdRef.current || (await startChatSession());
+    if (!activeConvId) {
+      // Session creation failed — remove from outbound queue and mark pending message failed
+      const idx = outboundQueueRef.current.lastIndexOf(text);
+      if (idx !== -1) outboundQueueRef.current.splice(idx, 1);
+      setPendingMessages((prev) =>
+        prev.map((p) => (p._pendingId === pendingId ? { ...p, _status: "failed" } : p))
+      );
+      cancelReplyTimer();
+      return;
+    }
+
+    // Connect immediately if WS isn't open/connecting yet, or flush if it just opened
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      flushOutboundQueue();
+    } else {
+      connectWebSocket(activeConvId);
+    }
   };
 
   // 5. Update Profile mid-chat
@@ -966,7 +1119,13 @@ export default function VisitorChatWidget() {
                   </div>
                   <div style={{ fontSize: 9, color: "#71717a", marginTop: 4, padding: "0 2px", display: "flex", alignItems: "center", gap: 4 }}>
                     {isPending ? (
-                      isDelivered ? <DeliveredCheck /> : <SendingDots />
+                      msg._status === "failed" ? (
+                        <span style={{ fontSize: 11, color: "#ef4444" }}>Failed to send</span>
+                      ) : isDelivered ? (
+                        <DeliveredCheck />
+                      ) : (
+                        <SendingDots />
+                      )
                     ) : (
                       <>
                         {isVisitor ? "You" : (msg.sender_name || agentName || "TradeAdmin Support")} • {formatTime(msg.created_at)}
