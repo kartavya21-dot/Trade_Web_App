@@ -102,6 +102,9 @@ export default function VisitorChatWidget() {
   const [visitorPhone, setVisitorPhone] = useState(
     () => localStorage.getItem("visitor_phone") || ""
   );
+  const [hasSubmittedForm, setHasSubmittedForm] = useState(
+    () => !!localStorage.getItem("visitor_conversation_id")
+  );
 
   const [messages, setMessages] = useState([]);
   const [pendingMessages, setPendingMessages] = useState([]); // optimistic messages waiting for ack
@@ -110,8 +113,9 @@ export default function VisitorChatWidget() {
   const [agentName, setAgentName] = useState(null);
   const [chatStatus, setChatStatus] = useState("DISCONNECTED"); // DISCONNECTED, CONNECTING, WAITING, ACTIVE, CLOSED
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [isSubmittingForm, setIsSubmittingForm] = useState(false);
+  const [formError, setFormError] = useState("");
   const [showTypingIndicator, setShowTypingIndicator] = useState(false);
-  const [awaitingReply, setAwaitingReply] = useState(false); // true when visitor sent a msg and no agent reply yet
   const [calloutIndex, setCalloutIndex] = useState(0);
   const [showCallout, setShowCallout] = useState(false);
   const [calloutDismissed, setCalloutDismissed] = useState(false);
@@ -127,6 +131,7 @@ export default function VisitorChatWidget() {
   const reconnectTimerRef = useRef(null);
   const reconnectAttemptRef = useRef(0);
   const intentionalCloseRef = useRef(false);
+  const connectWebSocketRef = useRef(null);
   const messagesEndRef = useRef(null);
   const replyTimerRef = useRef(null); // 30s auto-message timer
 
@@ -145,7 +150,7 @@ export default function VisitorChatWidget() {
   // Auto-scroll to bottom of chat
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, pendingMessages, isOpen, showTypingIndicator]);
+  }, [messages, pendingMessages, isOpen, hasSubmittedForm, showTypingIndicator]);
 
   // Cleanup timer on unmount
   useEffect(() => {
@@ -177,11 +182,9 @@ export default function VisitorChatWidget() {
     if (replyTimerRef.current) clearTimeout(replyTimerRef.current);
 
     setShowTypingIndicator(true);
-    setAwaitingReply(true);
 
     replyTimerRef.current = setTimeout(() => {
       setShowTypingIndicator(false);
-      setAwaitingReply(false);
       replyTimerRef.current = null;
 
       // Inject a local system message (not sent to backend)
@@ -204,7 +207,6 @@ export default function VisitorChatWidget() {
       replyTimerRef.current = null;
     }
     setShowTypingIndicator(false);
-    setAwaitingReply(false);
   };
 
   const resetVisitorSession = () => {
@@ -227,13 +229,15 @@ export default function VisitorChatWidget() {
     setVisitorName("");
     setVisitorEmail("");
     setVisitorPhone("");
+    setHasSubmittedForm(false);
+    setShowProfileModal(false);
+    setFormError("");
     setMessages([]);
     setPendingMessages([]);
     setDeliveredIds(new Set());
     setAgentName(null);
     setChatStatus("DISCONNECTED");
     setShowTypingIndicator(false);
-    setAwaitingReply(false);
     if (replyTimerRef.current) {
       clearTimeout(replyTimerRef.current);
       replyTimerRef.current = null;
@@ -267,10 +271,17 @@ export default function VisitorChatWidget() {
     }
   };
 
-  // 2. Start or resume chat session directly without upfront forms (single-flight locked)
-  const startChatSession = () => {
+  // 2. Start or resume chat session after visitor submits pre-chat details (single-flight locked)
+  const handleStartChatSession = async (e) => {
+    if (e) e.preventDefault();
+    const trimmedName = visitorName.trim();
+    const trimmedPhone = visitorPhone.trim();
+    const trimmedEmail = visitorEmail.trim();
+    if (!trimmedName || !trimmedPhone) return null;
+
     if (conversationIdRef.current) {
-      return Promise.resolve(conversationIdRef.current);
+      setHasSubmittedForm(true);
+      return conversationIdRef.current;
     }
     if (startPromiseRef.current) {
       return startPromiseRef.current;
@@ -278,6 +289,8 @@ export default function VisitorChatWidget() {
 
     const promise = (async () => {
       try {
+        setIsSubmittingForm(true);
+        setFormError("");
         setChatStatus("CONNECTING");
 
         const existingUuid =
@@ -288,9 +301,9 @@ export default function VisitorChatWidget() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             uuid: existingUuid,
-            name: visitorName.trim() || undefined,
-            email: visitorEmail.trim() || undefined,
-            phone: visitorPhone.trim() || undefined,
+            name: trimmedName,
+            phone: trimmedPhone,
+            email: trimmedEmail || undefined,
           }),
         });
 
@@ -303,17 +316,27 @@ export default function VisitorChatWidget() {
         // Persist visitor details and session in localStorage before updating React state
         localStorage.setItem("visitor_conversation_id", data.conversation_id);
         localStorage.setItem("visitor_uuid", data.visitor_uuid);
+        localStorage.setItem("visitor_name", trimmedName);
+        localStorage.setItem("visitor_phone", trimmedPhone);
+        if (trimmedEmail) {
+          localStorage.setItem("visitor_email", trimmedEmail);
+        } else {
+          localStorage.removeItem("visitor_email");
+        }
 
         setConversationId(data.conversation_id);
         setVisitorUuid(data.visitor_uuid);
+        setHasSubmittedForm(true);
 
         await fetchHistory(data.conversation_id, data.visitor_uuid);
         return data.conversation_id;
       } catch (err) {
-        console.error("Direct chat session start error:", err);
+        console.error("Pre-chat submission error:", err);
+        setFormError("Unable to start chat right now. Please try again.");
         setChatStatus("DISCONNECTED");
         return null;
       } finally {
+        setIsSubmittingForm(false);
         startPromiseRef.current = null;
       }
     })();
@@ -452,11 +475,13 @@ export default function VisitorChatWidget() {
     };
   };
 
-  // 3. Connect WebSocket when conversationId is available
-  useEffect(() => {
-    if (!conversationId) return;
+  connectWebSocketRef.current = connectWebSocket;
 
-    connectWebSocket(conversationId);
+  // 3. Connect WebSocket when conversationId is available and pre-chat form is submitted
+  useEffect(() => {
+    if (!conversationId || !hasSubmittedForm) return;
+
+    connectWebSocketRef.current(conversationId);
 
     return () => {
       if (reconnectTimerRef.current) {
@@ -470,9 +495,9 @@ export default function VisitorChatWidget() {
         wsConvIdRef.current = null;
       }
     };
-  }, [conversationId]);
+  }, [conversationId, hasSubmittedForm]);
 
-  // Handle open widget (Instant Connect on click)
+  // Handle open widget
   const handleToggleWidget = () => {
     const nextOpen = !isOpen;
     setIsOpen(nextOpen);
@@ -481,18 +506,18 @@ export default function VisitorChatWidget() {
       setShowCallout(false);
       const currentConvId = conversationIdRef.current;
       const currentVisitorUuid = visitorUuidRef.current;
-      if (currentConvId && currentVisitorUuid) {
+      if (currentConvId && hasSubmittedForm) {
         fetchHistory(currentConvId, currentVisitorUuid);
         connectWebSocket(currentConvId);
-      } else {
-        startChatSession();
       }
     }
   };
 
-  // 4. Send Message over WebSocket — with optimistic pending, outbound queue, and auto-connect
+  // 4. Send Message over WebSocket — with optimistic pending, outbound queue, and auto-reconnect
   const handleSendMessage = async (e) => {
     e.preventDefault();
+    if (!hasSubmittedForm || !conversationIdRef.current) return;
+
     const text = inputText.trim();
     if (!text) return;
 
@@ -501,7 +526,7 @@ export default function VisitorChatWidget() {
       _pendingId: pendingId,
       message: text,
       sender_type: "VISITOR",
-      sender_name: "You",
+      sender_name: visitorName || "You",
       created_at: new Date().toISOString(),
       _status: "sending",
     };
@@ -520,19 +545,7 @@ export default function VisitorChatWidget() {
     // Queue message so ws.onopen sends it as soon as the socket finishes connecting
     outboundQueueRef.current.push(text);
 
-    const activeConvId = conversationIdRef.current || (await startChatSession());
-    if (!activeConvId) {
-      // Session creation failed — remove from outbound queue and mark pending message failed
-      const idx = outboundQueueRef.current.lastIndexOf(text);
-      if (idx !== -1) outboundQueueRef.current.splice(idx, 1);
-      setPendingMessages((prev) =>
-        prev.map((p) => (p._pendingId === pendingId ? { ...p, _status: "failed" } : p))
-      );
-      cancelReplyTimer();
-      return;
-    }
-
-    // Connect immediately if WS isn't open/connecting yet, or flush if it just opened
+    const activeConvId = conversationIdRef.current;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       flushOutboundQueue();
     } else {
@@ -926,7 +939,9 @@ export default function VisitorChatWidget() {
                     }}
                   />
                   <small style={{ color: "#a1a1aa", fontSize: 11 }}>
-                    {chatStatus === "ACTIVE"
+                    {!hasSubmittedForm
+                      ? "Pre-Chat Registration"
+                      : chatStatus === "ACTIVE"
                       ? `Connected with ${agentName || "Agent"}`
                       : chatStatus === "WAITING"
                       ? "Waiting for an available agent..."
@@ -941,13 +956,15 @@ export default function VisitorChatWidget() {
             </div>
 
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <button
-                onClick={() => setShowProfileModal(!showProfileModal)}
-                style={{ background: "none", border: "none", color: "#a1a1aa", cursor: "pointer", fontSize: 16 }}
-                title="Your contact details (optional)"
-              >
-                ⚙️
-              </button>
+              {hasSubmittedForm && (
+                <button
+                  onClick={() => setShowProfileModal(!showProfileModal)}
+                  style={{ background: "none", border: "none", color: "#a1a1aa", cursor: "pointer", fontSize: 16 }}
+                  title="Edit profile details"
+                >
+                  ⚙️
+                </button>
+              )}
               <button
                 onClick={() => setIsOpen(false)}
                 style={{ background: "none", border: "none", color: "#a1a1aa", cursor: "pointer", fontSize: 18 }}
@@ -958,8 +975,8 @@ export default function VisitorChatWidget() {
             </div>
           </div>
 
-          {/* Profile Edit Overlay Modal (Optional contact details) */}
-          {showProfileModal && (
+          {/* Profile Edit Overlay Modal (For active sessions) */}
+          {showProfileModal && hasSubmittedForm && (
             <form
               onSubmit={handleSaveProfile}
               style={{
@@ -973,7 +990,7 @@ export default function VisitorChatWidget() {
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <div style={{ fontSize: 12, fontWeight: "bold", color: "#2dd4bf" }}>
-                  Your Contact Details (Optional)
+                  Update Contact Details
                 </div>
                 <button
                   type="button"
@@ -984,14 +1001,26 @@ export default function VisitorChatWidget() {
                   ✕
                 </button>
               </div>
-              <p style={{ margin: 0, fontSize: 11, color: "#a1a1aa", lineHeight: 1.4 }}>
-                Leave your info so our support team can follow up with you if you leave the chat.
-              </p>
               <input
                 type="text"
-                placeholder="Your Name (Optional)"
+                placeholder="Your Name"
                 value={visitorName}
                 onChange={(e) => setVisitorName(e.target.value)}
+                style={{
+                  padding: "8px 10px",
+                  backgroundColor: "#18181b",
+                  border: "1px solid #3f3f46",
+                  color: "#fff",
+                  borderRadius: 8,
+                  fontSize: 12,
+                  outline: "none",
+                }}
+              />
+              <input
+                type="tel"
+                placeholder="Phone Number"
+                value={visitorPhone}
+                onChange={(e) => setVisitorPhone(e.target.value)}
                 style={{
                   padding: "8px 10px",
                   backgroundColor: "#18181b",
@@ -1007,21 +1036,6 @@ export default function VisitorChatWidget() {
                 placeholder="Your Email (Optional)"
                 value={visitorEmail}
                 onChange={(e) => setVisitorEmail(e.target.value)}
-                style={{
-                  padding: "8px 10px",
-                  backgroundColor: "#18181b",
-                  border: "1px solid #3f3f46",
-                  color: "#fff",
-                  borderRadius: 8,
-                  fontSize: 12,
-                  outline: "none",
-                }}
-              />
-              <input
-                type="tel"
-                placeholder="Phone Number (Optional)"
-                value={visitorPhone}
-                onChange={(e) => setVisitorPhone(e.target.value)}
                 style={{
                   padding: "8px 10px",
                   backgroundColor: "#18181b",
@@ -1050,146 +1064,281 @@ export default function VisitorChatWidget() {
             </form>
           )}
 
-          {/* Active Chat Messages Interface */}
-          <div style={{ flex: 1, padding: 16, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
-            {allDisplayMessages.map((msg) => {
-              const isVisitor = msg.sender_type === "VISITOR";
-              const isSystem = msg._type === "system";
-              const isPending = msg._type === "pending";
-              const isDelivered = msg._isDelivered;
-
-              // System messages get a distinct centered style
-              if (isSystem) {
-                return (
-                  <div
-                    key={msg.id}
-                    style={{
-                      alignSelf: "center",
-                      maxWidth: "90%",
-                      animation: "vcw-fade-in-up 0.3s ease",
-                    }}
-                  >
-                    <div
-                      style={{
-                        padding: "10px 16px",
-                        borderRadius: 12,
-                        fontSize: 12,
-                        lineHeight: 1.5,
-                        color: "#e4e4e7",
-                        backgroundColor: "#1e293b",
-                        border: "1px solid #334155",
-                        textAlign: "center",
-                      }}
-                    >
-                      {msg.message}
-                    </div>
-                    <div style={{ fontSize: 9, color: "#64748b", marginTop: 4, textAlign: "center" }}>
-                      {formatTime(msg.created_at)}
-                    </div>
-                  </div>
-                );
-              }
-
-              return (
-                <div
-                  key={msg.id || msg._pendingId}
-                  style={{
-                    alignSelf: isVisitor ? "flex-end" : "flex-start",
-                    maxWidth: "80%",
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: isVisitor ? "flex-end" : "flex-start",
-                    animation: isPending ? "vcw-fade-in-up 0.25s ease" : undefined,
-                  }}
-                >
-                  <div
-                    style={{
-                      padding: "10px 14px",
-                      borderRadius: isVisitor ? "16px 16px 2px 16px" : "16px 16px 16px 2px",
-                      fontSize: 13,
-                      lineHeight: 1.4,
-                      border: isVisitor ? "none" : "1px solid #3f3f46",
-                      wordBreak: "break-word",
-                      opacity: isPending && !isDelivered ? 0.7 : 1,
-                      transition: "opacity 0.3s ease",
-                    }}
-                    className={`${isVisitor ? "bg-gradient-to-r from-indigo-600 to-indigo-500" : "bg-[#27272a]"}`}
-                  >
-                    {msg.message}
-                  </div>
-                  <div style={{ fontSize: 9, color: "#71717a", marginTop: 4, padding: "0 2px", display: "flex", alignItems: "center", gap: 4 }}>
-                    {isPending ? (
-                      msg._status === "failed" ? (
-                        <span style={{ fontSize: 11, color: "#ef4444" }}>Failed to send</span>
-                      ) : isDelivered ? (
-                        <DeliveredCheck />
-                      ) : (
-                        <SendingDots />
-                      )
-                    ) : (
-                      <>
-                        {isVisitor ? "You" : (msg.sender_name || agentName || "TradeAdmin Support")} • {formatTime(msg.created_at)}
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-            {/* Typing indicator — shown after visitor sends, hidden on agent reply or 30s timeout */}
-            {showTypingIndicator && <TypingIndicator />}
-            <div ref={messagesEndRef} />
-          </div>
-
-          {/* Input Footer */}
-          <form
-            onSubmit={handleSendMessage}
-            style={{
-              padding: 12,
-              backgroundColor: "#27272a",
-              borderTop: "1px solid #3f3f46",
-              display: "flex",
-              gap: 8,
-            }}
-          >
-            <input
-              type="text"
-              placeholder={
-                chatStatus === "CLOSED"
-                  ? "This conversation is closed."
-                  : "Type your message..."
-              }
-              value={inputText}
-              disabled={chatStatus === "CLOSED"}
-              onChange={(e) => setInputText(e.target.value)}
+          {/* Screen A: Pre-Chat Registration Form (Name & Phone required, Email optional) */}
+          {!hasSubmittedForm ? (
+            <form
+              onSubmit={handleStartChatSession}
               style={{
                 flex: 1,
-                padding: "10px 14px",
+                padding: 24,
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "center",
+                gap: 14,
                 backgroundColor: "#18181b",
-                border: "1px solid #3f3f46",
-                color: "#ffffff",
-                borderRadius: 10,
-                fontSize: 13,
-                outline: "none",
-              }}
-            />
-            <button
-              type="submit"
-              disabled={chatStatus === "CLOSED" || !inputText.trim()}
-              style={{
-                padding: "10px 16px",
-                backgroundColor: chatStatus === "CLOSED" || !inputText.trim() ? "#3f3f46" : "#0d9488",
-                color: chatStatus === "CLOSED" || !inputText.trim() ? "#71717a" : "#ffffff",
-                border: "none",
-                borderRadius: 10,
-                cursor: chatStatus === "CLOSED" || !inputText.trim() ? "not-allowed" : "pointer",
-                fontWeight: "bold",
-                fontSize: 13,
-                transition: "background-color 0.2s ease",
+                overflowY: "auto",
               }}
             >
-              Send
-            </button>
-          </form>
+              <div style={{ textAlign: "center", marginBottom: 4 }}>
+                <h3 style={{ margin: "0 0 6px 0", fontSize: 16, color: "#ffffff" }}>👋 Welcome to Support</h3>
+                <p style={{ margin: 0, fontSize: 12, color: "#a1a1aa", lineHeight: 1.4 }}>
+                  Please share your details below so our support team can assist you right away.
+                </p>
+              </div>
+
+              <div>
+                <label style={{ display: "block", fontSize: 11, fontWeight: "bold", color: "#a1a1aa", marginBottom: 6 }}>
+                  FULL NAME <span style={{ color: "#ef4444" }}>*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Jane Doe"
+                  value={visitorName}
+                  onChange={(e) => setVisitorName(e.target.value)}
+                  style={{
+                    width: "100%",
+                    boxSizing: "border-box",
+                    padding: "10px 14px",
+                    backgroundColor: "#27272a",
+                    border: "1px solid #3f3f46",
+                    color: "#ffffff",
+                    borderRadius: 10,
+                    fontSize: 13,
+                    outline: "none",
+                  }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: "block", fontSize: 11, fontWeight: "bold", color: "#a1a1aa", marginBottom: 6 }}>
+                  PHONE NUMBER <span style={{ color: "#ef4444" }}>*</span>
+                </label>
+                <input
+                  type="tel"
+                  required
+                  placeholder="e.g. +1 555-0199"
+                  value={visitorPhone}
+                  onChange={(e) => setVisitorPhone(e.target.value)}
+                  style={{
+                    width: "100%",
+                    boxSizing: "border-box",
+                    padding: "10px 14px",
+                    backgroundColor: "#27272a",
+                    border: "1px solid #3f3f46",
+                    color: "#ffffff",
+                    borderRadius: 10,
+                    fontSize: 13,
+                    outline: "none",
+                  }}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: "block", fontSize: 11, fontWeight: "bold", color: "#a1a1aa", marginBottom: 6 }}>
+                  EMAIL ADDRESS <span style={{ color: "#71717a", fontWeight: "normal" }}>(Optional)</span>
+                </label>
+                <input
+                  type="email"
+                  placeholder="e.g. jane@example.com"
+                  value={visitorEmail}
+                  onChange={(e) => setVisitorEmail(e.target.value)}
+                  style={{
+                    width: "100%",
+                    boxSizing: "border-box",
+                    padding: "10px 14px",
+                    backgroundColor: "#27272a",
+                    border: "1px solid #3f3f46",
+                    color: "#ffffff",
+                    borderRadius: 10,
+                    fontSize: 13,
+                    outline: "none",
+                  }}
+                />
+              </div>
+
+              {formError && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "#fca5a5",
+                    backgroundColor: "rgba(127, 29, 29, 0.35)",
+                    border: "1px solid rgba(239, 68, 68, 0.4)",
+                    borderRadius: 8,
+                    padding: "8px 10px",
+                    textAlign: "center",
+                  }}
+                >
+                  {formError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={isSubmittingForm || !visitorName.trim() || !visitorPhone.trim()}
+                style={{
+                  marginTop: 4,
+                  padding: "12px 16px",
+                  backgroundColor:
+                    isSubmittingForm || !visitorName.trim() || !visitorPhone.trim() ? "#3f3f46" : "#0d9488",
+                  color:
+                    isSubmittingForm || !visitorName.trim() || !visitorPhone.trim() ? "#71717a" : "#ffffff",
+                  border: "none",
+                  borderRadius: 10,
+                  cursor:
+                    isSubmittingForm || !visitorName.trim() || !visitorPhone.trim() ? "not-allowed" : "pointer",
+                  fontWeight: "bold",
+                  fontSize: 14,
+                  transition: "background-color 0.2s ease",
+                }}
+              >
+                {isSubmittingForm ? "Connecting..." : "Start Chatting →"}
+              </button>
+            </form>
+          ) : (
+            /* Screen B: Active Chat Messages Interface */
+            <>
+              <div style={{ flex: 1, padding: 16, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
+                {allDisplayMessages.map((msg) => {
+                  const isVisitor = msg.sender_type === "VISITOR";
+                  const isSystem = msg._type === "system";
+                  const isPending = msg._type === "pending";
+                  const isDelivered = msg._isDelivered;
+
+                  // System messages get a distinct centered style
+                  if (isSystem) {
+                    return (
+                      <div
+                        key={msg.id}
+                        style={{
+                          alignSelf: "center",
+                          maxWidth: "90%",
+                          animation: "vcw-fade-in-up 0.3s ease",
+                        }}
+                      >
+                        <div
+                          style={{
+                            padding: "10px 16px",
+                            borderRadius: 12,
+                            fontSize: 12,
+                            lineHeight: 1.5,
+                            color: "#e4e4e7",
+                            backgroundColor: "#1e293b",
+                            border: "1px solid #334155",
+                            textAlign: "center",
+                          }}
+                        >
+                          {msg.message}
+                        </div>
+                        <div style={{ fontSize: 9, color: "#64748b", marginTop: 4, textAlign: "center" }}>
+                          {formatTime(msg.created_at)}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={msg.id || msg._pendingId}
+                      style={{
+                        alignSelf: isVisitor ? "flex-end" : "flex-start",
+                        maxWidth: "80%",
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: isVisitor ? "flex-end" : "flex-start",
+                        animation: isPending ? "vcw-fade-in-up 0.25s ease" : undefined,
+                      }}
+                    >
+                      <div
+                        style={{
+                          padding: "10px 14px",
+                          borderRadius: isVisitor ? "16px 16px 2px 16px" : "16px 16px 16px 2px",
+                          fontSize: 13,
+                          lineHeight: 1.4,
+                          border: isVisitor ? "none" : "1px solid #3f3f46",
+                          wordBreak: "break-word",
+                          opacity: isPending && !isDelivered ? 0.7 : 1,
+                          transition: "opacity 0.3s ease",
+                        }}
+                        className={`${isVisitor ? "bg-gradient-to-r from-indigo-600 to-indigo-500" : "bg-[#27272a]"}`}
+                      >
+                        {msg.message}
+                      </div>
+                      <div style={{ fontSize: 9, color: "#71717a", marginTop: 4, padding: "0 2px", display: "flex", alignItems: "center", gap: 4 }}>
+                        {isPending ? (
+                          msg._status === "failed" ? (
+                            <span style={{ fontSize: 11, color: "#ef4444" }}>Failed to send</span>
+                          ) : isDelivered ? (
+                            <DeliveredCheck />
+                          ) : (
+                            <SendingDots />
+                          )
+                        ) : (
+                          <>
+                            {isVisitor ? "You" : (msg.sender_name || agentName || "TradeAdmin Support")} • {formatTime(msg.created_at)}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {/* Typing indicator — shown after visitor sends, hidden on agent reply or 30s timeout */}
+                {showTypingIndicator && <TypingIndicator />}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Input Footer */}
+              <form
+                onSubmit={handleSendMessage}
+                style={{
+                  padding: 12,
+                  backgroundColor: "#27272a",
+                  borderTop: "1px solid #3f3f46",
+                  display: "flex",
+                  gap: 8,
+                }}
+              >
+                <input
+                  type="text"
+                  placeholder={
+                    chatStatus === "CLOSED"
+                      ? "This conversation is closed."
+                      : "Type your message..."
+                  }
+                  value={inputText}
+                  disabled={chatStatus === "CLOSED"}
+                  onChange={(e) => setInputText(e.target.value)}
+                  style={{
+                    flex: 1,
+                    padding: "10px 14px",
+                    backgroundColor: "#18181b",
+                    border: "1px solid #3f3f46",
+                    color: "#ffffff",
+                    borderRadius: 10,
+                    fontSize: 13,
+                    outline: "none",
+                  }}
+                />
+                <button
+                  type="submit"
+                  disabled={chatStatus === "CLOSED" || !inputText.trim()}
+                  style={{
+                    padding: "10px 16px",
+                    backgroundColor: chatStatus === "CLOSED" || !inputText.trim() ? "#3f3f46" : "#0d9488",
+                    color: chatStatus === "CLOSED" || !inputText.trim() ? "#71717a" : "#ffffff",
+                    border: "none",
+                    borderRadius: 10,
+                    cursor: chatStatus === "CLOSED" || !inputText.trim() ? "not-allowed" : "pointer",
+                    fontWeight: "bold",
+                    fontSize: 13,
+                    transition: "background-color 0.2s ease",
+                  }}
+                >
+                  Send
+                </button>
+              </form>
+            </>
+          )}
         </div>
       )}
     </div>
